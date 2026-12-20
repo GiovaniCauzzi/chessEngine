@@ -73,6 +73,22 @@ class MakeUnmakeTest(unittest.TestCase):
                 self.assertEqual(board.fen(), fen_before)
                 self.assertEqual(board.hash, hash_before)
 
+    def test_null_move(self):
+        board = Board()
+        board.push_san("e4")
+        board.push_san("Nf6")
+        board.push_san("e5")
+        board.push_san("d5")          # en passant is possible now
+        before = (board.fen(), board.hash, board.repetition_count(), list(board.move_stack))
+        board.push_null()
+        self.assertEqual(board.turn, BLACK)
+        self.assertIsNone(board.ep_square)
+        self.assertEqual(board.hash, board._compute_hash())
+        self.assertEqual(board.halfmove_clock, 0)
+        board.pop_null()
+        self.assertEqual((board.fen(), board.hash, board.repetition_count(),
+                          list(board.move_stack)), before)
+
     def test_copy_is_independent(self):
         board = Board()
         clone = board.copy()

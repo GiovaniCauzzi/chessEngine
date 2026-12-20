@@ -19,10 +19,11 @@ from typing import Dict, List, Optional
 
 from chess_engine import (ALGORITHMS, BLACK, WHITE, AlphaBetaPlayer, Board, Move,
                           Player, SearchResult, create_player, export_pgn,
-                          format_score)
+                          format_score, native)
 from chess_engine.board import FILES, RANKS
 
 HUMAN = "Human"
+MAX_DEPTH = 30
 
 LIGHT_SQ = "#f0d9b5"
 DARK_SQ = "#b58863"
@@ -140,8 +141,8 @@ class ChessApp:
             combo.bind("<<ComboboxSelected>>", lambda e, c=color: self._on_kind_changed(c))
             ttk.Label(box, text="depth").grid(row=row, column=2, padx=(6, 2))
             cls = ALGORITHMS.get(defaults[color])
-            depth = tk.StringVar(value=str(cls.default_depth if cls else 3))
-            spin = ttk.Spinbox(box, from_=1, to=12, textvariable=depth, width=4,
+            depth = tk.StringVar(value=str(cls.suggested_depth() if cls else 3))
+            spin = ttk.Spinbox(box, from_=1, to=MAX_DEPTH, textvariable=depth, width=4,
                                command=self._on_settings_changed)
             spin.grid(row=row, column=3)
             spin.bind("<Return>", self._on_settings_changed)
@@ -166,11 +167,19 @@ class ChessApp:
         ttk.Spinbox(box, from_=0, to=5000, increment=100, textvariable=self.delay_var,
                     width=4).grid(row=3, column=3, pady=2)
 
+        if native.available():
+            engine_note = ("Searches run in the C engine on all CPU cores. Plain Minimax "
+                           "explores every line: depth 5 takes a few seconds, 6+ "
+                           "minutes.")
+        else:
+            reason = (native.unavailable_reason() or "unknown error").splitlines()[0]
+            engine_note = ("Searches run in pure Python (C engine unavailable: "
+                           f"{reason}). Plain Minimax explores every line: depth 4 takes "
+                           "a while, 5+ can take minutes.")
         ttk.Label(box, foreground="#666", wraplength=270, justify="left",
-                  text="Depth is counted in plies (one side's move). Plain Minimax "
-                       "explores every line: depth 4 takes a while, 5+ can take "
-                       "minutes. Alpha-Beta stops at the depth or the time limit, "
-                       "whichever comes first.").grid(
+                  text="Depth is counted in plies (one side's move). " + engine_note +
+                       " Alpha-Beta stops at the depth or the time limit, whichever "
+                       "comes first.").grid(
             row=4, column=0, columnspan=4, sticky="w", pady=(8, 0))
 
         # --- buttons -----------------------------------------------------
@@ -224,7 +233,8 @@ class ChessApp:
             uses_depth = cls is not None and cls.uses_depth
             self.depth_spins[color].configure(state="normal" if uses_depth else "disabled")
             depth = self._read_number(self.depth_vars[color],
-                                      cls.default_depth if uses_depth else 1, 1, 12, int)
+                                      cls.suggested_depth() if uses_depth else 1, 1,
+                                      MAX_DEPTH, int)
             config = (kind, depth if uses_depth else None,
                       time_limit if cls is AlphaBetaPlayer else None)
             if self._configs.get(color) != config:
@@ -237,7 +247,7 @@ class ChessApp:
     def _on_kind_changed(self, color):
         cls = ALGORITHMS.get(self.kind_vars[color].get())
         if cls is not None and cls.uses_depth:
-            self.depth_vars[color].set(str(cls.default_depth))
+            self.depth_vars[color].set(str(cls.suggested_depth()))
         self._on_settings_changed()
 
     def _on_settings_changed(self, *_):
@@ -413,6 +423,8 @@ class ChessApp:
             white_score = result.score if mover == WHITE else -result.score
             text += (f"\ndepth {result.depth} | {result.nodes:,} nodes | "
                      f"{result.elapsed:.2f}s | eval {format_score(white_score)} (White's view)")
+            if player is not None:
+                text += f"\n{player.engine_info}"
         self.info_var.set(text)
 
     # ======================================================= computer players

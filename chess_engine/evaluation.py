@@ -108,30 +108,86 @@ for _kind, _table in _PST.items():
     PIECE_SQUARE[_kind.upper()], PIECE_SQUARE[_kind] = _signed_tables(_table, PIECE_VALUES[_kind])
 KING_MG = dict(zip("Kk", _signed_tables(_KING_MIDDLEGAME)))
 KING_EG = dict(zip("Kk", _signed_tables(_KING_ENDGAME)))
+_KMG_W, _KMG_B = KING_MG["K"], KING_MG["k"]
+_KEG_W, _KEG_B = KING_EG["K"], KING_EG["k"]
 
 # Game phase: 24 with all minor/major pieces on the board, 0 with none.
-PHASE_WEIGHT = {"N": 1, "B": 1, "R": 2, "Q": 4, "n": 1, "b": 1, "r": 2, "q": 4}
+PHASE_WEIGHT = {"P": 0, "N": 1, "B": 1, "R": 2, "Q": 4,
+                "p": 0, "n": 1, "b": 1, "r": 2, "q": 4}
 MAX_PHASE = 24
 
 
 def evaluate(board: Board) -> int:
     """Static score in centipawns from White's point of view."""
-    score = 0
+    psq, phase = incremental_terms(board)
+    return evaluate_terms(board, psq, phase)
+
+
+# --------------------------------------------------------------------------
+# Incremental evaluation
+#
+# The search does not rescan the board at every node.  It keeps two running
+# totals, updated with move_delta() before each move:
+#   psq    material + piece-square score of every piece except the kings
+#   phase  game phase (uncapped)
+# and evaluate_terms() adds the king tables, which depend on the phase.
+# --------------------------------------------------------------------------
+
+def incremental_terms(board: Board):
+    """``(psq, phase)`` totals for a position, computed from scratch."""
+    psq = 0
     phase = 0
     pst = PIECE_SQUARE
     weights = PHASE_WEIGHT
     for sq, p in enumerate(board.squares):
         if p is None or p == "K" or p == "k":
             continue
-        score += pst[p][sq]
-        phase += weights.get(p, 0)
+        psq += pst[p][sq]
+        phase += weights[p]
+    return psq, phase
+
+
+def evaluate_terms(board: Board, psq: int, phase: int) -> int:
+    """Score from White's point of view, given the running totals."""
     if phase > MAX_PHASE:
         phase = MAX_PHASE
-    wk, bk = board.king_squares["w"], board.king_squares["b"]
-    mg = KING_MG["K"][wk] + KING_MG["k"][bk]
-    eg = KING_EG["K"][wk] + KING_EG["k"][bk]
-    score += (mg * phase + eg * (MAX_PHASE - phase)) // MAX_PHASE
-    return score
+    king_squares = board.king_squares
+    wk, bk = king_squares["w"], king_squares["b"]
+    mg = _KMG_W[wk] + _KMG_B[bk]
+    eg = _KEG_W[wk] + _KEG_B[bk]
+    return psq + (mg * phase + eg * (MAX_PHASE - phase)) // MAX_PHASE
+
+
+def move_delta(board: Board, move):
+    """How ``(psq, phase)`` change if ``move`` is played (call before push)."""
+    s = board.squares
+    fr, to, promo = move
+    piece = s[fr]
+    captured = s[to]
+    pst = PIECE_SQUARE
+    if piece == "K" or piece == "k":
+        d = 0
+        if to - fr == 2 or fr - to == 2:  # castling: the rook moves too
+            rook = "R" if piece == "K" else "r"
+            if to > fr:
+                d = pst[rook][fr + 1] - pst[rook][fr + 3]
+            else:
+                d = pst[rook][fr - 1] - pst[rook][fr - 4]
+        if captured is None:
+            return d, 0
+        return d - pst[captured][to], -PHASE_WEIGHT[captured]
+    d = -pst[piece][fr]
+    dphase = 0
+    if captured is not None:
+        d -= pst[captured][to]
+        dphase = -PHASE_WEIGHT[captured]
+    elif to == board.ep_square and (piece == "P" or piece == "p"):
+        victim_sq = to - 8 if piece == "P" else to + 8
+        d -= pst[s[victim_sq]][victim_sq]
+    if promo:
+        placed = promo.upper() if piece == "P" else promo
+        return d + pst[placed][to], dphase + PHASE_WEIGHT[placed]
+    return d + pst[piece][to], dphase
 
 
 def evaluate_relative(board: Board) -> int:

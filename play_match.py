@@ -7,7 +7,9 @@ Examples::
     python play_match.py random random --games 20 --seed 1 --pgn games.pgn
 
 Player spec: ``random``, ``greedy``, ``minimax[:depth]``, ``alphabeta[:depth]``.
-With ``--games`` > 1 the players swap colours every game.
+With ``--games`` > 1 the players swap colours every game.  Minimax and
+Alpha-Beta use the C engine when it is available (``--backend python`` to
+force pure Python).
 """
 
 from __future__ import annotations
@@ -31,12 +33,20 @@ def main(argv=None) -> int:
     parser.add_argument("--fen", default=None, help="starting position")
     parser.add_argument("--seed", type=int, default=None, help="random seed")
     parser.add_argument("--pgn", default=None, help="append the games to this PGN file")
+    parser.add_argument("--backend", choices=["auto", "native", "python"], default="auto",
+                        help="C engine or pure Python (default: C engine if available)")
+    parser.add_argument("--threads", type=int, default=None,
+                        help="threads per C search (default: all cores; 1 with --seed)")
     parser.add_argument("--verbose", "-v", action="store_true", help="print every move")
     args = parser.parse_args(argv)
 
     seed = args.seed
-    p1 = player_from_spec(args.player1, args.time, seed)
-    p2 = player_from_spec(args.player2, args.time, None if seed is None else seed + 1)
+    p1 = player_from_spec(args.player1, args.time, seed, args.threads, args.backend)
+    p2 = player_from_spec(args.player2, args.time, None if seed is None else seed + 1,
+                          args.threads, args.backend)
+    for player in (p1, p2):
+        if player.uses_depth:
+            print(f"{player.label}: {player.engine_info}")
     start = Board(args.fen) if args.fen else Board()
     points = {p1.label: 0.0, p2.label: 0.0}
     if p1.label == p2.label:  # same settings on both sides

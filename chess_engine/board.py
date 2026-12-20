@@ -632,6 +632,34 @@ class Board:
         self.hash = h
         return move
 
+    def push_null(self) -> None:
+        """Pass the turn without moving (for null-move pruning in a search).
+
+        Undo it with :meth:`pop_null`, never :meth:`pop`.  The move list is
+        not touched, and the halfmove clock restarts so that a position from
+        before the null move is not counted as a repetition.
+        """
+        h = self.hash
+        self._undo.append((None, self.castling, self.ep_square, self.halfmove_clock,
+                           self.fullmove_number, h, None))
+        if self.ep_square is not None:
+            h ^= ZOBRIST_EP_FILE[self.ep_square & 7]
+            self.ep_square = None
+        self.turn = BLACK if self.turn == WHITE else WHITE
+        h ^= ZOBRIST_BLACK_TO_MOVE
+        self.halfmove_clock = 0
+        self.hash = h
+        self._history.append(h)
+
+    def pop_null(self) -> None:
+        """Undo :meth:`push_null`."""
+        _, _, ep, half, _, h, _ = self._undo.pop()
+        self._history.pop()
+        self.turn = BLACK if self.turn == WHITE else WHITE
+        self.ep_square = ep
+        self.halfmove_clock = half
+        self.hash = h
+
     def push_uci(self, text: str) -> Move:
         move = Move.from_uci(text)
         if move not in self.legal_moves():

@@ -12,11 +12,19 @@ Random      picks any legal move.
 Greedy      looks one ply ahead and grabs the best immediate material /
             position gain (it does not see the reply).
 Minimax     textbook minimax, *no pruning*, searching exactly N plies.
-            Exponential: fun to watch, slow beyond depth 3-4.
-Alpha-Beta  negamax with alpha-beta pruning, iterative deepening, move
+            Exponential: fun to watch, slow beyond depth 3-4 in Python.
+Alpha-Beta  negamax with alpha-beta pruning, iterative deepening, principal
+            variation search, null-move pruning, late move reductions, move
             ordering (TT move, MVV-LVA, killers, history), a transposition
             table, check extension and quiescence search.  Much stronger
             per second than plain minimax.
+
+Back ends
+---------
+Minimax and Alpha-Beta run in C when the native library is available (see
+``native.py``: it is built with gcc on first use), otherwise in pure Python.
+Both back ends implement the same algorithms; the C one is far faster and
+uses several CPU cores.  Pass ``backend="python"`` or ``"native"`` to choose.
 """
 
 from __future__ import annotations
@@ -26,9 +34,10 @@ import threading
 import time
 from typing import Dict, NamedTuple, Optional, Type
 
+from . import native
 from .board import WHITE, Board, Move
-from .evaluation import (MATE_SCORE, MATE_THRESHOLD, PIECE_VALUES, evaluate,
-                         evaluate_relative)
+from .evaluation import (MATE_SCORE, MATE_THRESHOLD, PIECE_VALUES, evaluate_relative,
+                         evaluate_terms, incremental_terms, move_delta)
 
 INF = 10 ** 9
 
@@ -50,8 +59,18 @@ class Player:
 
     name = "Player"
     description = ""
-    uses_depth = False      # does the "depth" setting mean anything?
-    default_depth = 0
+    uses_depth = False          # does the "depth" setting mean anything?
+    default_depth = 0           # default depth in pure Python
+    native_default_depth = 0    # default depth with the C engine (0 = same)
+    backend = "python"          # "python" or "native" (set per instance)
+    threads = 1
+
+    @classmethod
+    def suggested_depth(cls, backend: Optional[str] = "auto") -> int:
+        """Default depth for this algorithm on the given back end."""
+        if cls.native_default_depth and native.resolve_backend(backend) == "native":
+            return cls.native_default_depth
+        return cls.default_depth
 
     def search(self, board: Board, stop_event: Optional[threading.Event] = None) -> SearchResult:
         raise NotImplementedError
@@ -63,14 +82,38 @@ class Player:
     def label(self) -> str:
         return self.name
 
+    @property
+    def engine_info(self) -> str:
+        """Short description of how the search runs, e.g. ``C engine, 4 threads``."""
+        if self.backend != "native":
+            return "Python"
+        return f"C engine, {self.threads} thread{'s' if self.threads != 1 else ''}"
+
     def __str__(self) -> str:
         return self.label
 
 
 class _CountingSearch(Player):
-    """Shared node counting and cancellation checks."""
+    """Shared node counting, cancellation checks and back-end selection."""
 
     _CHECK_EVERY = 1024  # nodes between checks of the clock / stop flag
+
+    def _setup(self, depth, seed, threads, backend, deterministic_threads):
+        if depth is None:
+            depth = self.suggested_depth(backend)
+        if depth < 1:
+            raise ValueError("depth must be at least 1")
+        self.depth = depth
+        self.rng = random.Random(seed)
+        self.backend = native.resolve_backend(backend)
+        if self.backend != "native":
+            self.threads = 1
+        elif threads:
+            self.threads = max(1, int(threads))
+        elif seed is not None and not deterministic_threads:
+            self.threads = 1  # keep seeded games reproducible
+        else:
+            self.threads = native.default_threads()
 
     def _begin(self, stop_event, time_limit=None):
         self._nodes = 0
@@ -153,29 +196,34 @@ class MinimaxPlayer(_CountingSearch):
                    "Every extra ply multiplies the work by ~30.")
     uses_depth = True
     default_depth = 3
+    native_default_depth = 4
 
-    def __init__(self, depth: int = 3, seed: Optional[int] = None):
-        if depth < 1:
-            raise ValueError("depth must be at least 1")
-        self.depth = depth
-        self.rng = random.Random(seed)
+    def __init__(self, depth: Optional[int] = None, seed: Optional[int] = None,
+                 threads: Optional[int] = None, backend: Optional[str] = "auto"):
+        # The C version shares out the root moves between threads; the result
+        # does not depend on the number of threads.
+        self._setup(depth, seed, threads, backend, deterministic_threads=True)
 
     @property
     def label(self):
         return f"{self.name} (depth {self.depth})"
 
     def search(self, board, stop_event=None):
+        if self.backend == "native":
+            return self._search_native(board, stop_event)
         self._begin(stop_event)
         board = board.copy()
         moves = board.legal_moves()
         if not moves:
             return SearchResult(None)
         maximizing = board.turn == WHITE
+        psq, phase = incremental_terms(board)
         best_score, best_moves = None, []
         try:
             for m in moves:
+                d, dp = move_delta(board, m)
                 board.push(m)
-                score = self._minimax(board, self.depth - 1, 1)
+                score = self._minimax(board, self.depth - 1, 1, psq + d, phase + dp)
                 board.pop()
                 if best_score is None or (score > best_score if maximizing else score < best_score):
                     best_score, best_moves = score, [m]
@@ -188,13 +236,39 @@ class MinimaxPlayer(_CountingSearch):
         return SearchResult(self.rng.choice(best_moves), relative, self.depth,
                             self._nodes, self._elapsed())
 
-    def _minimax(self, board: Board, depth: int, ply: int) -> int:
-        """Score from White's point of view (White maximises, Black minimises)."""
+    def _search_native(self, board, stop_event):
+        start = time.perf_counter()
+        moves = board.legal_moves()
+        if not moves:
+            return SearchResult(None)
+        res = native.search(board, moves, native.MINIMAX, self.depth,
+                            threads=self.threads, stop_event=stop_event)
+        maximizing = board.turn == WHITE
+        best_score, best_moves = None, []
+        for m, score, done in zip(moves, res.root_scores, res.root_done):
+            if not done:
+                continue  # cancelled before this move was finished
+            if best_score is None or (score > best_score if maximizing else score < best_score):
+                best_score, best_moves = score, [m]
+            elif score == best_score:
+                best_moves.append(m)
+        elapsed = time.perf_counter() - start
+        if not best_moves:
+            return SearchResult(None, 0, 0, res.nodes, elapsed)
+        relative = best_score if maximizing else -best_score
+        return SearchResult(self.rng.choice(best_moves), relative, self.depth, res.nodes, elapsed)
+
+    def _minimax(self, board: Board, depth: int, ply: int, psq: int, phase: int) -> int:
+        """Score from White's point of view (White maximises, Black minimises).
+
+        ``psq`` and ``phase`` are the running evaluation totals (see
+        evaluation.move_delta), so leaves are scored without a board scan.
+        """
         self._tick()
         if depth <= 0:
             if board.is_check() and not board.has_legal_moves():
                 return self._mated(board, ply)
-            return evaluate(board)
+            return evaluate_terms(board, psq, phase)
         if board.halfmove_clock >= 100 or board.repetition_count() >= 2:
             return 0
         moves = board.legal_moves()
@@ -203,16 +277,18 @@ class MinimaxPlayer(_CountingSearch):
         if board.turn == WHITE:
             best = -INF
             for m in moves:
+                d, dp = move_delta(board, m)
                 board.push(m)
-                value = self._minimax(board, depth - 1, ply + 1)
+                value = self._minimax(board, depth - 1, ply + 1, psq + d, phase + dp)
                 board.pop()
                 if value > best:
                     best = value
         else:
             best = INF
             for m in moves:
+                d, dp = move_delta(board, m)
                 board.push(m)
-                value = self._minimax(board, depth - 1, ply + 1)
+                value = self._minimax(board, depth - 1, ply + 1, psq + d, phase + dp)
                 board.pop()
                 if value < best:
                     best = value
@@ -236,19 +312,24 @@ _ORDER_VALUE = {"p": 100, "n": 320, "b": 330, "r": 500, "q": 900, "k": 1000}
 
 class AlphaBetaPlayer(_CountingSearch):
     name = "Alpha-Beta"
-    description = ("Negamax with alpha-beta pruning, iterative deepening, move "
-                   "ordering, transposition table and quiescence search.")
+    description = ("Negamax with alpha-beta pruning, iterative deepening, PVS, "
+                   "null-move pruning, late move reductions, move ordering, "
+                   "transposition table and quiescence search.")
     uses_depth = True
     default_depth = 5
+    native_default_depth = 12
 
-    def __init__(self, depth: int = 5, time_limit: Optional[float] = 5.0,
-                 seed: Optional[int] = None):
-        if depth < 1:
-            raise ValueError("depth must be at least 1")
-        self.depth = depth
+    def __init__(self, depth: Optional[int] = None, time_limit: Optional[float] = 5.0,
+                 seed: Optional[int] = None, threads: Optional[int] = None,
+                 backend: Optional[str] = "auto", hash_mb: int = 32):
+        # With the C engine, several threads share the transposition table
+        # (Lazy SMP).  That makes the result timing-dependent, so a seeded
+        # player uses one thread unless ``threads`` says otherwise.
+        self._setup(depth, seed, threads, backend, deterministic_threads=False)
         self.time_limit = time_limit  # seconds; None or 0 = depth only
-        self.rng = random.Random(seed)
+        self.hash_mb = hash_mb
         self._tt: Dict[int, tuple] = {}
+        self._native_tt: Optional[native.TranspositionTable] = None
 
     @property
     def label(self):
@@ -260,12 +341,6 @@ class AlphaBetaPlayer(_CountingSearch):
 
     def search(self, board, stop_event=None):
         self._begin(stop_event, self.time_limit)
-        self._killers = [[None, None] for _ in range(_MAX_PLY + 2)]
-        self._history: Dict[tuple, int] = {}
-        if len(self._tt) > _TT_MAX_ENTRIES:
-            self._tt.clear()
-
-        board = board.copy()
         moves = board.legal_moves()
         if not moves:
             return SearchResult(None)
@@ -274,13 +349,26 @@ class AlphaBetaPlayer(_CountingSearch):
         self.rng.shuffle(moves)
         if len(moves) == 1:
             return SearchResult(moves[0], evaluate_relative(board), 0, 0, self._elapsed())
+        if self.backend == "native":
+            if self._native_tt is None:
+                self._native_tt = native.TranspositionTable(self.hash_mb)
+            res = native.search(board, moves, native.ALPHABETA, self.depth, self.time_limit,
+                                self.threads, stop_event, self._native_tt)
+            return SearchResult(moves[res.best], res.score, res.depth, res.nodes, self._elapsed())
 
+        self._killers = [[None, None] for _ in range(_MAX_PLY + 2)]
+        self._history: Dict[tuple, int] = {}
+        if len(self._tt) > _TT_MAX_ENTRIES:
+            self._tt.clear()
+        board = board.copy()
+        psq, phase = incremental_terms(board)
         best_move, best_score, completed = moves[0], 0, 0
         for depth in range(1, self.depth + 1):
             self._allow_timeout = depth > 1  # always finish depth 1
             self._root_best = None
             try:
-                best_score, best_move = self._search_root(board, moves, depth, best_move)
+                best_score, best_move = self._search_root(board, moves, depth, best_move,
+                                                          psq, phase)
                 completed = depth
             except SearchCancelled:
                 # The previous best move is searched first, so a move that beat
@@ -292,13 +380,21 @@ class AlphaBetaPlayer(_CountingSearch):
                 break  # forced mate found; deeper search will not change it
         return SearchResult(best_move, best_score, completed, self._nodes, self._elapsed())
 
-    def _search_root(self, board, moves, depth, pv_move):
+    def _search_root(self, board, moves, depth, pv_move, psq, phase):
         alpha, beta = -INF, INF
         ordered = self._order(board, moves, pv_move, 0)
         best_move = ordered[0]
-        for m in ordered:
+        for i, m in enumerate(ordered):
+            d, dp = move_delta(board, m)
             board.push(m)
-            score = -self._negamax(board, depth - 1, -beta, -alpha, 1)
+            if i == 0:
+                score = -self._negamax(board, depth - 1, -beta, -alpha, 1, psq + d, phase + dp)
+            else:
+                score = -self._negamax(board, depth - 1, -alpha - 1, -alpha, 1,
+                                       psq + d, phase + dp)
+                if alpha < score < beta:
+                    score = -self._negamax(board, depth - 1, -beta, -alpha, 1,
+                                           psq + d, phase + dp)
             board.pop()
             if score > alpha:
                 alpha, best_move = score, m
@@ -307,18 +403,20 @@ class AlphaBetaPlayer(_CountingSearch):
 
     # ------------------------------------------------------------ search
 
-    def _negamax(self, board: Board, depth: int, alpha: int, beta: int, ply: int) -> int:
+    def _negamax(self, board: Board, depth: int, alpha: int, beta: int, ply: int,
+                 psq: int, phase: int, allow_null: bool = True) -> int:
         self._tick()
         if board.halfmove_clock >= 100 or board.repetition_count() >= 2:
             return 0
         if ply >= _MAX_PLY:
-            return evaluate_relative(board)
+            score = evaluate_terms(board, psq, phase)
+            return score if board.turn == WHITE else -score
 
         in_check = board.is_check()
         if in_check:
             depth += 1  # check extension: never stop the search while in check
         if depth <= 0:
-            return self._quiesce(board, alpha, beta, ply)
+            return self._quiesce(board, alpha, beta, ply, psq, phase)
 
         alpha_orig = alpha
         key = board.hash
@@ -335,16 +433,56 @@ class AlphaBetaPlayer(_CountingSearch):
                 if e_flag == _UPPER and score <= alpha:
                     return score
 
+        # Null-move pruning: if passing the turn still beats beta, a real move
+        # almost certainly will too.  Not in check (passing would be illegal)
+        # and not with only pawns left (zugzwang is common there).
+        if (allow_null and not in_check and depth >= 3
+                and -MATE_THRESHOLD < beta < MATE_THRESHOLD
+                and _has_non_pawn_material(board)):
+            static = evaluate_terms(board, psq, phase)
+            if board.turn != WHITE:
+                static = -static
+            if static >= beta:
+                r = 3 if depth >= 6 else 2
+                board.push_null()
+                score = -self._negamax(board, depth - 1 - r, -beta, -beta + 1, ply + 1,
+                                       psq, phase, False)
+                board.pop_null()
+                if score >= beta:
+                    return beta if score >= MATE_THRESHOLD else score
+
         moves = board.legal_moves()
         if not moves:
             return -(MATE_SCORE - ply) if in_check else 0
 
         squares = board.squares
+        killer1, killer2 = self._killers[ply]
         best, best_move = -INF, None
-        for m in self._order(board, moves, tt_move, ply):
+        for i, m in enumerate(self._order(board, moves, tt_move, ply)):
             quiet = squares[m.to_sq] is None and m.promotion is None
+            d, dp = move_delta(board, m)
             board.push(m)
-            score = -self._negamax(board, depth - 1, -beta, -alpha, ply + 1)
+            if i == 0:
+                score = -self._negamax(board, depth - 1, -beta, -alpha, ply + 1,
+                                       psq + d, phase + dp)
+            else:
+                # Late move reductions: a quiet move late in the ordering is
+                # searched one or two plies shallower first ...
+                r = 0
+                if (depth >= 3 and i >= 3 and quiet and not in_check
+                        and m != killer1 and m != killer2 and not board.is_check()):
+                    r = 2 if (i >= 6 and depth >= 5) else 1
+                # ... and principal variation search: prove the move is no
+                # better than the best so far with a null window, and only
+                # search it properly when that proof fails.
+                score = -self._negamax(board, depth - 1 - r, -alpha - 1, -alpha, ply + 1,
+                                       psq + d, phase + dp)
+                if r and score > alpha:
+                    score = -self._negamax(board, depth - 1, -alpha - 1, -alpha, ply + 1,
+                                           psq + d, phase + dp)
+                if alpha < score < beta:
+                    score = -self._negamax(board, depth - 1, -beta, -alpha, ply + 1,
+                                           psq + d, phase + dp)
             board.pop()
             if score > best:
                 best, best_move = score, m
@@ -368,10 +506,13 @@ class AlphaBetaPlayer(_CountingSearch):
         self._tt[key] = (depth, _score_to_tt(best, ply), flag, best_move)
         return best
 
-    def _quiesce(self, board: Board, alpha: int, beta: int, ply: int) -> int:
+    def _quiesce(self, board: Board, alpha: int, beta: int, ply: int,
+                 psq: int, phase: int) -> int:
         """Search captures only, so the evaluation is not taken mid-exchange."""
         self._tick()
-        stand_pat = evaluate_relative(board)
+        stand_pat = evaluate_terms(board, psq, phase)
+        if board.turn != WHITE:
+            stand_pat = -stand_pat
         if stand_pat >= beta:
             return stand_pat
         if stand_pat > alpha:
@@ -387,8 +528,9 @@ class AlphaBetaPlayer(_CountingSearch):
             gain = PIECE_VALUES[victim.lower()] if victim is not None else 100
             if m.promotion is None and stand_pat + gain + 200 < alpha:
                 continue  # delta pruning: even winning this piece cannot help
+            d, dp = move_delta(board, m)
             board.push(m)
-            score = -self._quiesce(board, -beta, -alpha, ply + 1)
+            score = -self._quiesce(board, -beta, -alpha, ply + 1, psq + d, phase + dp)
             board.pop()
             if score >= beta:
                 return score
@@ -416,6 +558,14 @@ class AlphaBetaPlayer(_CountingSearch):
             return -min(history.get((m.from_sq, m.to_sq), 0), 700_000)
 
         return sorted(moves, key=key)
+
+
+def _has_non_pawn_material(board: Board) -> bool:
+    """Does the side to move have a knight, bishop, rook or queen?"""
+    s = board.squares
+    if board.turn == WHITE:
+        return "Q" in s or "R" in s or "B" in s or "N" in s
+    return "q" in s or "r" in s or "b" in s or "n" in s
 
 
 def _score_to_tt(score: int, ply: int) -> int:
@@ -458,22 +608,29 @@ _ALIASES = {
 
 def create_player(name: str, depth: Optional[int] = None,
                   time_limit: Optional[float] = None,
-                  seed: Optional[int] = None) -> Player:
-    """Build a player by algorithm name (see ``ALGORITHMS``)."""
+                  seed: Optional[int] = None,
+                  threads: Optional[int] = None,
+                  backend: Optional[str] = "auto") -> Player:
+    """Build a player by algorithm name (see ``ALGORITHMS``).
+
+    ``threads`` and ``backend`` only matter for Minimax and Alpha-Beta.
+    """
     canonical = _ALIASES.get(name.lower().replace(" ", ""), name)
     if canonical not in ALGORITHMS:
         raise ValueError(f"unknown algorithm {name!r}; choose from {', '.join(ALGORITHMS)}")
     cls = ALGORITHMS[canonical]
     kwargs = {"seed": seed}
     if cls.uses_depth:
-        kwargs["depth"] = depth if depth else cls.default_depth
+        kwargs.update(depth=depth or None, threads=threads, backend=backend)
     if cls is AlphaBetaPlayer and time_limit is not None:
         kwargs["time_limit"] = time_limit
     return cls(**kwargs)
 
 
 def player_from_spec(spec: str, time_limit: Optional[float] = None,
-                     seed: Optional[int] = None) -> Player:
+                     seed: Optional[int] = None, threads: Optional[int] = None,
+                     backend: Optional[str] = "auto") -> Player:
     """Parse ``"name[:depth]"``, e.g. ``"minimax:3"`` or ``"alphabeta:5"``."""
     name, _, depth = spec.partition(":")
-    return create_player(name, int(depth) if depth else None, time_limit, seed)
+    return create_player(name, int(depth) if depth else None, time_limit, seed,
+                         threads, backend)

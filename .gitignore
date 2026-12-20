@@ -1,0 +1,5 @@
+# Native library built from chess_engine/_native/engine.c on first use
+chess_engine/_native/*.dll
+chess_engine/_native/*.so
+chess_engine/_native/*.dylib
+chess_engine/_native/*.tmp
