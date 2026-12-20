@@ -1,5 +1,18 @@
+# Python bytecode: regenerated automatically and specific to the Python version
+__pycache__/
+*.py[cod]
+
+# Virtual environments
+.venv/
+venv/
+
 # Native library built from chess_engine/_native/engine.c on first use
 chess_engine/_native/*.dll
 chess_engine/_native/*.so
 chess_engine/_native/*.dylib
 chess_engine/_native/*.tmp
+
+# Operating system files
+Thumbs.db
+desktop.ini
+.DS_Store
